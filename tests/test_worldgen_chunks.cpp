@@ -3,6 +3,7 @@
 
 #include "falcon/world/decoration.hpp"
 #include "falcon/world/features.hpp"
+#include "../src/world/features_internal.hpp"
 #include "falcon/worldgen/lod_surface.hpp"
 #include "falcon/worldgen/structure_jigsaw.hpp"
 #include "falcon/worldgen/structure_template.hpp"
@@ -370,6 +371,144 @@ void testJungleTrees(const GameData& gd, const falcon::BlockRegistry& registry) 
     std::printf("  (no jungle chunk near chunk 0,48 of seed 0: the jungle's trees and vines were not checked)\n");
 }
 
+// A flat test surface, but the real placements, biome filters and random streams. The desert patch is
+// attempted in every chunk, so a test that rejects every cane cannot pass the shore case.
+void testCane(const GameData& gd, const falcon::BlockRegistry& registry) {
+    using falcon::Block;
+    std::string error;
+    GeneratorOptions options;
+    options.singleBiome = "minecraft:desert";
+    auto gen = OverworldGenerator::create(gd.root, registry, 12345, error, options);
+    CHECK(gen != nullptr);
+    if (!gen) return;
+    const Block water = registry.find("water").value(), sand = registry.find("sand").value(), lava = registry.find("lava").value();
+    gen->setChunkStage([=](std::vector<Block>& blocks, int cx, int) {
+        std::fill(blocks.begin(), blocks.end(), Block::Air);
+        for (int i = 0; i < 256; ++i) {
+            const bool bank = cx != 0 && (i & 1) != 0;
+            blocks[static_cast<std::size_t>(62 - falcon::kMinY + i * falcon::kWorldHeight)] = bank ? sand : cx == 1 ? lava : water;
+        }
+    });
+    const auto features = falcon::Features::load(*gen, registry, gd.root, error);
+    CHECK(features != nullptr);
+    if (!features) return;
+    for (int cx = 0; cx < 3; ++cx) {
+        ChunkExtras extras;
+        auto chunk = gen->generate(cx, 0, extras);
+        features->decorateOnly(*chunk, cx, 0, extras, "minecraft:block_column");
+        int count = 0;
+        for (int z = 0; z < 16; ++z) {
+            for (int x = 0; x < 16; ++x) {
+                for (int y = 63; y < 68; ++y) {
+                    if (registry.type(chunk->at(x, y, z)).name != "sugar_cane") continue;
+                    ++count;
+                    const Block below = chunk->at(x, y - 1, z);
+                    CHECK(below == sand || registry.type(below).name == "sugar_cane");
+                }
+            }
+        }
+        CHECK(cx == 2 ? count > 0 : count == 0);
+    }
+}
+
+// A swamp patch scatters candidates both above and below its starting height. Check the whole
+// decoration, including the adjacent chunks' writes, rather than just the first patch predicate.
+void testSwamp(const GameData& gd, const falcon::BlockRegistry& registry) {
+    std::string error;
+    GeneratorOptions options;
+    options.singleBiome = "minecraft:swamp";
+    auto gen = OverworldGenerator::create(gd.root, registry, 0, error, options);
+    CHECK(gen != nullptr);
+    if (!gen) return;
+    falcon::Decorator decorator(*gen, registry, 0, gd.root);
+    int mushrooms = 0, bushes = 0, unsupported = 0;
+    for (int cz = -2; cz < 2; ++cz) {
+        for (int cx = -2; cx < 2; ++cx) {
+            ChunkExtras extras;
+            auto chunk = gen->generate(cx, cz, extras);
+            decorator.decorate(*chunk, cx, cz, extras);
+            for (int y = 50; y < 100; ++y) {
+                for (int z = 0; z < 16; ++z) {
+                    for (int x = 0; x < 16; ++x) {
+                        const auto& name = registry.type(chunk->at(x, y, z)).name;
+                        if (name == "brown_mushroom" || name == "red_mushroom") ++mushrooms;
+                        else if (name == "firefly_bush") ++bushes;
+                        else if (name != "sugar_cane") continue;
+                        const auto below = chunk->at(x, y - 1, z);
+                        if (name == "sugar_cane" && registry.type(below).name == name) continue;
+                        if (!registry.state(below).has(falcon::kStateOpaqueCube)) ++unsupported;
+                    }
+                }
+            }
+        }
+    }
+    std::printf("  swamp: %d mushrooms, %d firefly bushes, %d unsupported plants\n", mushrooms, bushes, unsupported);
+    CHECK(unsupported == 0 && mushrooms > 0 && bushes > 0);
+}
+
+// A birch's two broad rows extend two blocks along both axes. Check the row just below the top log
+// across two seams on a slope, including negative coordinates, then regenerate in reverse order.
+void testTreeBorders(const GameData& gd, const falcon::BlockRegistry& registry) {
+    using falcon::Block;
+    std::string error;
+    GeneratorOptions options;
+    options.singleBiome = "minecraft:birch_forest";
+    auto gen = OverworldGenerator::create(gd.root, registry, 12345, error, options);
+    CHECK(gen != nullptr);
+    if (!gen) return;
+    constexpr int base = 121;
+    const Block grass = registry.find("grass_block").value();
+    const auto ground = [](int x, int z) { return base + (x >= 0) + (z >= 0); };
+    gen->setChunkStage([=](std::vector<Block>& blocks, int cx, int cz) {
+        std::fill(blocks.begin(), blocks.end(), Block::Air);
+        const int y = ground(cx, cz) - 1 - falcon::kMinY;
+        for (int i = 0; i < 256; ++i) blocks[static_cast<std::size_t>(y + i * falcon::kWorldHeight)] = grass;
+    });
+    std::array<std::shared_ptr<falcon::Chunk>, 4> chunks;
+    for (int pass = 0; pass < 2; ++pass) {
+        const auto features = falcon::Features::load(*gen, registry, gd.root, error);
+        CHECK(features != nullptr);
+        if (!features) return;
+        for (int j = 0; j < 4; ++j) {
+            const auto i = static_cast<std::size_t>(pass == 0 ? j : 3 - j);
+            const int cx = static_cast<int>(i % 2) - 1, cz = static_cast<int>(i / 2) - 1;
+            ChunkExtras extras;
+            auto chunk = gen->generate(cx, cz, extras);
+            features->decorate(*chunk, cx, cz, extras);
+            if (pass == 0) {
+                chunks[i] = chunk;
+            } else {
+                for (int y = base; y < base + 10; ++y)
+                    for (int z = 0; z < 16; ++z)
+                        for (int x = 0; x < 16; ++x) CHECK(chunk->at(x, y, z) == chunks[i]->at(x, y, z));
+            }
+        }
+    }
+    const auto at = [&](int x, int y, int z) {
+        const auto i = static_cast<std::size_t>(x / 16 + 2 * (z / 16));
+        return chunks[i]->at(x & 15, y, z & 15);
+    };
+    int crossings = 0;
+    for (int z = 0; z < 32; ++z) {
+        for (int x = 0; x < 32; ++x) {
+            int y = ground(x - 16, z - 16);
+            if (registry.type(at(x, y, z)).name != "birch_log") continue;
+            while (y < base + 10 && registry.type(at(x, y, z)).name == "birch_log") ++y;
+            const auto check = [&](int bx, int bz) {
+                const Block state = at(bx, y - 2, bz);
+                const auto& name = registry.type(state).name;
+                if (name == "birch_leaves") CHECK(registry.get(state, "distance") != "7");
+                CHECK(name == "birch_leaves" || name == "birch_log" || name == "bee_nest");
+                ++crossings;
+            };
+            if (x >= 14 && x <= 17) check(x < 16 ? 16 : 15, z);
+            if (z >= 14 && z <= 17) check(x, z < 16 ? 16 : 15);
+        }
+    }
+    std::printf("  birch crowns: %d cross-border rows\n", crossings);
+    CHECK(crossings > 0);
+}
+
 void performanceReport(const GameData& gd, const falcon::BlockRegistry& registry) {
     const std::size_t before = falcon::processWorkingSetBytes();
     std::string error;
@@ -433,6 +572,12 @@ void performanceReport(const GameData& gd, const falcon::BlockRegistry& registry
 
 int main() {
     std::printf("worldgen chunk tests\n");
+    // BitRandomSource combines the high words of the real Xoroshiro vectors in test_worldgen_support.hpp.
+    // Seed zero has a negative low word, so an unsigned OR instead of signed addition fails here.
+    falcon::features::DecorationRandom random(0);
+    CHECK(random.nextLong() == 0x2A2CA487CCBC22D7LL);
+    CHECK(random.setDecorationSeed(0, -16, 32) == 0x67024E86F3BA87B0LL);
+    CHECK(random.setDecorationSeed(12345, -16, 32) == 0x3ADCDD5AFAAEA349LL);
     testSeedHash();
     testClimateBasics();
 
@@ -463,6 +608,9 @@ int main() {
                 } else {
                     std::printf("  generator created in %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
                     testPrimitives(*gen, *registry);
+                    testCane(gd, *registry);
+                    testSwamp(gd, *registry);
+                    testTreeBorders(gd, *registry);
                     testJungleTrees(gd, *registry);
                     Truth truth;
                     if (!std::filesystem::exists(testDataPath("chunks_seed12345.bin"))) {

@@ -23,8 +23,7 @@ bool placeSimpleBlock(Context& context, const nlohmann::json& config, int x, int
     const Block state = stateOf(*toPlace, context.registry, context.random);
     if (state == Block::Air) return false;
     const bool replace = replaceable(context.registry, context.world.get(x, y, z));
-    auto reader = [&context](int rx, int ry, int rz) { return context.world.get(rx, ry, rz); };
-    const bool survives = context.support.canSurvive(state, x, y, z, reader);
+    const bool survives = context.world.canSurvive(context.support, state, x, y, z);
     static const bool trace = std::getenv("FALCON_FEATURE_TRACE") != nullptr;
     if (trace && context.nearOnly == false) {
         std::fprintf(stderr, "[simple] %s at %d,%d,%d: here %s replaceable %d survives %d\n", context.registry.describe(state).c_str(), x, y, z,
@@ -35,6 +34,13 @@ bool placeSimpleBlock(Context& context, const nlohmann::json& config, int x, int
     const StateInfo& info = context.registry.state(context.world.get(x, y, z));
     Block placed = state;
     if (context.registry.get(state, "waterlogged") == "false" && info.has(kStateWater)) placed = context.registry.with(state, "waterlogged", "true");
+    if (context.support.isLowerHalf(placed)) {
+        const Block above = context.world.get(x, y + 1, z);
+        const auto& upper = context.registry.state(above);
+        if (y + 1 >= context.bounds.minY + context.bounds.height) return false;
+        if (!context.registry.isAir(above) && (!upper.has(kStateReplaceable) || upper.has(kStateWater) != context.registry.state(placed).has(kStateWater) || upper.has(kStateLava))) return false;
+        context.world.set(x, y + 1, z, context.support.upperHalf(placed));
+    }
     context.world.set(x, y, z, placed);
     return true;
 }

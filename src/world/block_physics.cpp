@@ -80,7 +80,8 @@ void BlockPhysics::randomTicks() {
                 const SectionPtr& section = chunk->sections[static_cast<std::size_t>(s)];
                 if (!section) continue;
                 if (section->isUniform() && !registry_.state(section->uniform).has(kStateLava)) continue;
-                for (int i = 0; i < randomTickSpeed_; ++i) {
+                // A tick can remove the last leaf and reset the section before the next draw.
+                for (int i = 0; i < randomTickSpeed_ && section; ++i) {
                     const int lx = nextInt(16), ly = nextInt(16), lz = nextInt(16);
                     const Block sampled = section->at(lx, ly, lz);
                     const StateInfo& info = registry_.state(sampled);

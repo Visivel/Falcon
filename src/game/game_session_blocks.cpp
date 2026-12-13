@@ -1010,7 +1010,9 @@ void GameSession::interact(double dt, bool active) {
             if (support_ && !support_->canSurvive(placed, place[0], place[1], place[2], at) && registry_->defaultState(heldBlock) != placed) placed = registry_->defaultState(heldBlock);
             const bool tall = support_ && support_->isLowerHalf(placed);
             const bool roomAbove = !tall || (place[1] + 1 < kMaxY && registry_->state(at(place[0], place[1] + 1, place[2])).has(kStateReplaceable));
-            const bool stands = !support_ || support_->canSurvive(placed, place[0], place[1], place[2], at);
+            int sky = 0, light = 0;
+            if (isBlockNamed(placed, "brown_mushroom") || isBlockNamed(placed, "red_mushroom")) renderer_.lightAt(place[0], place[1], place[2], sky, light);
+            const bool stands = !support_ || support_->canSurvive(placed, place[0], place[1], place[2], at, std::max(sky, light));
             if (registry_->isAir(placed) || !roomAbove || !stands) return false;
             if (tall) {  // a tall plant or a door is two blocks: the upper half first, so the lower one finds its other half
                 renderer_.setBlock(place[0], place[1] + 1, place[2], support_->upperHalf(placed));

@@ -51,17 +51,15 @@ bool placeConfiguredType(Context& context, std::string_view type, const nlohmann
     if (type == "minecraft:projected_random_patchy_square") return placeProjectedRandomPatchySquare(context, doc, x, y, z);
     if (type == "minecraft:no_op") return false;
     if (type == "minecraft:random_selector") {
-        // RandomSelectorFeature: one roll, then the entries in order against their chances, else the default.
-        float roll = context.random.nextFloat();
+        // Each entry gets its own roll, stopping at the first success.
         const auto features = doc.find("features");
         if (features != doc.end() && features->is_array()) {
             for (const auto& entry : *features) {
                 const float chance = entry.value("chance", 0.0f);
-                if (roll < chance) {
+                if (context.random.nextFloat() < chance) {
                     const auto feature = entry.find("feature");
                     return feature != entry.end() && placeInline(context, *feature, x, y, z);
                 }
-                roll -= chance;
             }
         }
         const auto fallback = doc.find("default");
@@ -90,7 +88,7 @@ bool placeConfiguredType(Context& context, std::string_view type, const nlohmann
         return placeInline(context, (*features)[pick], x, y, z);
     }
     if (type == "minecraft:random_boolean_selector") {
-        const auto feature = doc.find(doc.value("value", true) ? "feature_true" : "feature_false");
+        const auto feature = doc.find(context.random.nextBoolean() ? "feature_true" : "feature_false");
         return feature != doc.end() && placeInline(context, *feature, x, y, z);
     }
     if (type == "minecraft:sequence") {

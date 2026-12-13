@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -42,7 +43,7 @@ public:
     }
     [[nodiscard]] std::int32_t nextInt();
     [[nodiscard]] std::int32_t nextInt(std::int32_t bound);
-    [[nodiscard]] std::int64_t nextLong() { return source_.nextLong(); }
+    [[nodiscard]] std::int64_t nextLong();
     [[nodiscard]] bool nextBoolean();
     [[nodiscard]] float nextFloat();
     [[nodiscard]] double nextDouble();
@@ -124,6 +125,7 @@ struct BlockPredicate {
     int heightMin = -1000000;    // height_match: the block's y (absolute)
     int heightMax = 1000000;
     Block state = Block::Air;    // would_survive
+    bool water = false, flowingWater = false, lava = false, flowingLava = false, empty = false;  // matching_fluids
     std::string tag;             // matching_block_tag
     std::vector<Block> blocks;   // matching_blocks
     std::vector<BlockPredicate> children;
@@ -177,12 +179,13 @@ public:
     FeatureWorld(Chunk& chunk, int chunkX, int chunkZ, const worldgen::ChunkExtras& extras, const worldgen::OverworldGenerator& generator,
                  const BlockRegistry& registry);
     // Writes the blocks back into the chunk (one rebuilt section per touched section).
-    void writeBack(Chunk& chunk);
+    void writeBack(Chunk& chunk, const BlockSupport& support);
 
     [[nodiscard]] int chunkX() const { return chunkX_; }
     [[nodiscard]] int chunkZ() const { return chunkZ_; }
     [[nodiscard]] bool inside(int x, int z) const;
     [[nodiscard]] Block get(int x, int y, int z) const;
+    [[nodiscard]] bool canSurvive(const BlockSupport& support, Block state, int x, int y, int z) const;
     // Out of the world or out of this chunk: dropped (see the comment in features.hpp).
     void set(int x, int y, int z, Block block);
     // Heightmap.getFirstAvailable (the y of the first free block above the highest that counts), for an x/z anywhere:
@@ -212,8 +215,14 @@ private:
     mutable std::unordered_map<std::int64_t, worldgen::BiomeId> biomeQuarts_;
 };
 
-// The table itself. One per world (shared by the threads that decorate chunks; everything here is read-only after
-// load()). Defined in the namespace of the class it belongs to (a nested class cannot be defined in another namespace).
+// Cross-border writes, in placement order. Keep them separate from the chunk until the receiving terrain is known.
+struct TreeBlock {
+    int x, y, z;
+    Block state;
+};
+using Branches = std::vector<TreeBlock>;
+
+// The table itself. One per world (shared by the threads that decorate chunks).
 }  // namespace features
 
 namespace features { struct Context; }
@@ -240,6 +249,16 @@ struct Features::Impl {
         float perChunk = 0.0f;
     };
     std::vector<TreeFact> treeFacts;  // by biome id
+
+    // A source can be requested by eight workers at once. Bound the cache to a 32 x 32 window of slots;
+    // a collision only costs another source pass. No chunk or player edits are kept here.
+    struct BranchSlot {
+        std::mutex mutex;
+        ChunkPos pos;
+        std::shared_ptr<const features::Branches> blocks;
+    };
+    mutable std::array<BranchSlot, 32 * 32> branches;
+    std::vector<bool> wooded;  // biomes whose placed features can grow trees
 
     const worldgen::OverworldGenerator* generator = nullptr;
     const BlockRegistry* registry = nullptr;
@@ -289,6 +308,7 @@ struct Context {
     // for a position within this margin of the chunk (the game writes into its neighbours; here each chunk does the
     // neighbour's part itself, see features.hpp).
     bool nearOnly = false;
+    Branches* branches = nullptr;  // the source pass collects outgoing tree blocks before clipping
     int targetX = 0, targetZ = 0;
     static constexpr int kBorderMargin = 8;
 

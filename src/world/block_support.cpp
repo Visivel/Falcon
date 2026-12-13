@@ -85,13 +85,18 @@ std::shared_ptr<const BlockSupport> BlockSupport::loadFromGameData(const fs::pat
         const auto block = registry.findBlock(name);
         if (!block) continue;
         const auto has = [&](const char* cls) { return chain.find(std::string("\"") + cls + "\"") != std::string::npos; };
-        // The classes whose canSurvive is "a block of the tag below": the plain plants. (Mushrooms, nether roots, the wither rose,
-        // lily pads, stems and the like have rules of their own and are left alone.)
-        const bool wither = has("WitherRoseBlock");
+        // Only the plants that inherit VegetationBlock's unmodified soil check use supports_vegetation.
         Soil soil = Soil::None;
-        if (has("CropBlock")) soil = Soil::Crops;
+        if (has("SugarCaneBlock")) soil = Soil::Cane;
+        else if (has("CactusBlock")) soil = Soil::Cactus;
+        else if (has("MushroomBlock")) soil = Soil::Mushroom;
+        else if (has("LeafLitterBlock")) soil = Soil::Sturdy;
+        else if (has("LilyPadBlock")) soil = Soil::LilyPad;
+        else if (has("CropBlock")) soil = Soil::Crops;
         else if (has("DryVegetationBlock")) soil = Soil::Dry;
-        else if (!wither && (has("DoublePlantBlock") || has("TallGrassBlock") || has("FlowerBlock") || has("SaplingBlock") || has("SweetBerryBushBlock"))) soil = Soil::Vegetation;
+        else if (has("FireflyBushBlock") || has("BushBlock") || has("FlowerBedBlock") || has("TallGrassBlock") || has("SaplingBlock") ||
+                 has("SweetBerryBushBlock") || (has("FlowerBlock") && !has("WitherRoseBlock")) ||
+                 (has("DoublePlantBlock") && !has("TallSeagrassBlock") && !has("SmallDripleafBlock"))) soil = Soil::Vegetation;
         out->soil_[static_cast<std::size_t>(*block)] = soil;
     }
     for (std::size_t i = 0; i < n; ++i) {
@@ -104,6 +109,11 @@ std::shared_ptr<const BlockSupport> BlockSupport::loadFromGameData(const fs::pat
         }
     }
     const fs::path tagDir = dir / "data" / "minecraft" / "tags" / "block";
+    out->caneTag_ = tagBlocks(tagDir, registry, "supports_sugar_cane");
+    out->caneSideTag_ = tagBlocks(tagDir, registry, "supports_sugar_cane_adjacently");
+    out->cactusTag_ = tagBlocks(tagDir, registry, "supports_cactus");
+    out->mushroomTag_ = tagBlocks(tagDir, registry, "overrides_mushroom_light_requirement");
+    out->lilyTag_ = tagBlocks(tagDir, registry, "supports_lily_pad");
     out->vegetationTag_ = tagBlocks(tagDir, registry, "supports_vegetation");
     out->cropsTag_ = tagBlocks(tagDir, registry, "supports_crops");
     out->dryTag_ = tagBlocks(tagDir, registry, "supports_dry_vegetation");
@@ -123,7 +133,7 @@ bool BlockSupport::needsSoil(Block block) const {
     return soil_[static_cast<std::size_t>(registry_->state(block).block)] != Soil::None;
 }
 
-bool BlockSupport::canSurvive(Block block, int x, int y, int z, const Reader& at) const {
+bool BlockSupport::canSurvive(Block block, int x, int y, int z, const Reader& at, int light) const {
     const std::size_t index = static_cast<std::size_t>(registry_->state(block).block);
     const Soil soil = soil_[index];
     // The upper half of a double block stands on its lower half; everything else on its soil.
@@ -146,11 +156,36 @@ bool BlockSupport::canSurvive(Block block, int x, int y, int z, const Reader& at
         return isSupport(at(x, y - 1, z));
     }
     if (soil == Soil::None) return true;
-    const std::size_t under = static_cast<std::size_t>(registry_->state(at(x, y - 1, z)).block);
+    const Block below = at(x, y - 1, z);
+    const auto& base = registry_->state(below);
+    const std::size_t under = base.block;
     switch (soil) {
         case Soil::Vegetation: return vegetationTag_[under] != 0;
         case Soil::Crops: return cropsTag_[under] != 0;
         case Soil::Dry: return dryTag_[under] != 0;
+        case Soil::Sturdy: return isSupport(below);
+        case Soil::LilyPad: {
+            const auto& here = registry_->state(at(x, y, z));
+            return (lilyTag_[under] || (base.has(kStateWater) && base.fluidLevel == 0)) && !here.has(kStateWater) && !here.has(kStateLava);
+        }
+        case Soil::Mushroom: return mushroomTag_[under] || (light < 13 && base.has(kStateOpaqueCube));
+        case Soil::Cane: {
+            if (under == index) return true;
+            if (!caneTag_[under]) return false;
+            const auto wet = [&](int dx, int dz) {
+                const auto& side = registry_->state(at(x + dx, y - 1, z + dz));
+                return side.has(kStateWater) || caneSideTag_[side.block];
+            };
+            return wet(-1, 0) || wet(1, 0) || wet(0, -1) || wet(0, 1);
+        }
+        case Soil::Cactus: {
+            if (under != index && !cactusTag_[under]) return false;
+            const auto blocked = [&](int dx, int dz) {
+                const auto& side = registry_->state(at(x + dx, y, z + dz));
+                return side.has(kStateFullCollision) || side.has(kStateLava);
+            };
+            return !blocked(-1, 0) && !blocked(1, 0) && !blocked(0, -1) && !blocked(0, 1) && !registry_->state(at(x, y + 1, z)).has(kStateLiquid);
+        }
         case Soil::None: break;
     }
     return true;

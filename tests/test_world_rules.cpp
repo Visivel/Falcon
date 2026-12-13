@@ -226,6 +226,20 @@ void test_block_physics_real(const std::filesystem::path& dataDir, const BlockRe
     host.setBlock(12, 61, 12, air);
     const BlockPhysics::Reader at = [&](int x, int y, int z) { return level.block(x, y, z); };
     CHECK(physics.afterNeighborChange(level.block(12, 62, 12), 12, 62, 12, at) == air);
+
+    // A crown may load before the chunk holding its trunk. Only decay once the search can finish.
+    const Block leaves = blocks.parse("oak_leaves[distance=7,persistent=false]").value();
+    level.setBlock(15, 85, 8, leaves);
+    physics.setRandomTickSpeed(65536);
+    physics.tick();
+    CHECK(level.block(15, 85, 8) == leaves);
+    level.putChunk({1, 0}, std::make_shared<Chunk>());
+    level.setBlock(16, 85, 8, blocks.find("oak_log").value());
+    physics.tick();
+    CHECK(level.block(15, 85, 8) == leaves);
+    level.setBlock(16, 85, 8, air);
+    physics.tick();
+    CHECK(level.block(15, 85, 8) == air);
 }
 
 // How long blocks take to dig and what they drop, from the game's tags and loot tables.

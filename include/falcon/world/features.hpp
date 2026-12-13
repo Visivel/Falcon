@@ -39,13 +39,10 @@ class BlockRegistry;
 // (world/nether_decoration.cpp), which is why the Nether's glowstone, fungi, vines and basalt columns and the End's
 // pillars, chorus plants and small islands are the game's as well.
 //
-// The steps are the game's GenerationStep.Decoration ones; a chunk is decorated with the features of the biomes of the
-// 3 x 3 chunks round it (the game decorates a chunk from the biome set of its neighbourhood and filters each position by
-// the biome there, writing into the whole 3 x 3 region). Here each chunk runs its neighbours' features itself and keeps
-// the writes that land inside it, which is the same result without the neighbours having to be open or finished first:
-// Here each chunk runs its neighbours' features itself and keeps
-// the writes that land inside it, which is the same result without the neighbours having to be open or finished first:
-// a tree that stands in the next chunk still puts the part of its crown that reaches into this one.
+// The game writes features into a 3 x 3 region. Here a chunk grows trees on its own terrain first. Its outgoing logs,
+// leaves and attachments are cached by origin or reconstructed from the same seed and terrain if not yet available.
+// Neighbours merge them in fixed order, checking the receiving blocks. This is not a shared mutable WorldGenRegion:
+// collisions across the seam are resolved at merge time and non-tree neighbour features still use a clipped replay.
 //
 // Environment (the probes are the ones to reach for when a tree is not where the game puts it):
 //   FALCON_FEATURE_TRACE=1        every placed feature a chunk tries, whether it wrote anything, and each count/height/

@@ -72,6 +72,30 @@ void test_block_support_real(const std::filesystem::path& dataDir, const BlockRe
     CHECK(!support->isDoubleHalf(b("oak_stairs[half=top]")) && !support->isDoubleHalf(b("stone")) && support->isDoubleHalf(b("oak_door[half=upper]")));
     CHECK(support->isDoubleHalf(b("sunflower[half=lower]")) && support->isDoubleHalf(b("rose_bush[half=upper]")));
 
+    // The plants' support checks apply both to placement and to a later loss of their soil.
+    for (const auto plant : {b("firefly_bush"), b("bush"), b("brown_mushroom"), b("red_mushroom"), b("sugar_cane"), b("cactus")}) {
+        world[{-2, 0, 0}] = b("water");
+        CHECK(!support->canSurvive(plant, -2, 1, 0, at));
+        world[{-2, 0, 0}] = air;
+        CHECK(support->afterNeighborChange(plant, -2, 1, 0, at) == air);
+    }
+    world[{-2, 0, 0}] = b("grass_block");
+    CHECK(support->canSurvive(b("firefly_bush"), -2, 1, 0, at));
+    CHECK(support->canSurvive(b("brown_mushroom"), -2, 1, 0, at, 12));
+    CHECK(!support->canSurvive(b("brown_mushroom"), -2, 1, 0, at, 13));
+    world[{-2, 0, 0}] = b("podzol");
+    CHECK(support->canSurvive(b("red_mushroom"), -2, 1, 0, at, 15));
+    const Block cane = b("sugar_cane");
+    world[{-2, 0, 0}] = b("sand");
+    world[{-3, 0, 0}] = b("water[level=1]");
+    CHECK(support->canSurvive(cane, -2, 1, 0, at));
+    world[{-2, 1, 0}] = cane;
+    CHECK(support->canSurvive(cane, -2, 2, 0, at));
+    world[{-3, 0, 0}] = b("lava");
+    world[{-2, 1, 0}] = support->afterNeighborChange(cane, -2, 1, 0, at);
+    CHECK(support->afterNeighborChange(cane, -2, 2, 0, at) == air);
+    world.clear();
+
     // Soil: grass, dirt and farmland carry flowers; stone and sand do not; crops want farmland; dead bushes like sand.
     world[{0, 0, 0}] = b("grass_block");
     world[{5, 0, 0}] = b("stone");

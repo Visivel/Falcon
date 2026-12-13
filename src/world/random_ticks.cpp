@@ -194,6 +194,8 @@ void BlockPhysics::decayLeaves(int x, int y, int z, Block b) {
         for (const auto& dir : kDir) {
             const int nx = cx + dir[0], ny = cy + dir[1], nz = cz + dir[2];
             if (!seen.insert({nx, ny, nz}).second) continue;
+            // An unloaded neighbour is not air. Defer decay until we can check its part of the crown.
+            if ((chunkOf(nx) != chunkOf(cx) || chunkOf(nz) != chunkOf(cz)) && !level_.chunk({chunkOf(nx), chunkOf(nz)})) return;
             const Block n = block(nx, ny, nz);
             const std::string& nn = registry_.type(static_cast<int>(registry_.state(n).block)).name;
             if (endsWith(nn, "_log") || endsWith(nn, "_wood") || endsWith(nn, "_stem") || endsWith(nn, "_hyphae")) return;  // (a trunk is near: it stays)

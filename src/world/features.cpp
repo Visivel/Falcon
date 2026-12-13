@@ -324,6 +324,17 @@ BlockPredicate parsePredicate(const nlohmann::json& j, const HeightBounds& bound
         out.kind = BlockPredicate::Kind::AlwaysTrue;
     } else if (type == "minecraft:matching_fluids" || type == "minecraft:fluid_match") {
         out.kind = BlockPredicate::Kind::MatchingFluids;
+        const auto fluids = j.find(type == "minecraft:fluid_match" ? "fluid" : "fluids");
+        if (fluids != j.end()) {
+            // A holder set may be a single id or an array (e.g. a cane patch accepts both forms of water).
+            for (const auto& id : *fluids) {
+                if (id == "minecraft:water") out.water = true;
+                else if (id == "minecraft:flowing_water") out.flowingWater = true;
+                else if (id == "minecraft:lava") out.lava = true;
+                else if (id == "minecraft:flowing_lava") out.flowingLava = true;
+                else if (id == "minecraft:empty") out.empty = true;
+            }
+        }
     } else if (type == "minecraft:all_of" || type == "minecraft:any_of") {
         out.kind = type == "minecraft:all_of" ? BlockPredicate::Kind::AllOf : BlockPredicate::Kind::AnyOf;
         // (a block predicate names its children "predicates"; a rule test names them "rules")
@@ -373,11 +384,8 @@ bool testPredicate(const BlockPredicate& p, Context& context, int x, int y, int 
     const Block block = context.world.get(px, py, pz);
     const StateInfo& info = context.registry.state(block);
     switch (p.kind) {
-        case BlockPredicate::Kind::WouldSurvive: {
-            if (p.state == Block::Air) return false;
-            auto reader = [&context](int rx, int ry, int rz) { return context.world.get(rx, ry, rz); };
-            return context.support.canSurvive(p.state, px, py, pz, reader);
-        }
+        case BlockPredicate::Kind::WouldSurvive:
+            return p.state != Block::Air && context.world.canSurvive(context.support, p.state, px, py, pz);
         case BlockPredicate::Kind::MatchingBlockTag:
             return context.tags.contains(p.tag, info.block);
         case BlockPredicate::Kind::MatchingBlocks: {
@@ -387,7 +395,9 @@ bool testPredicate(const BlockPredicate& p, Context& context, int x, int y, int 
             return false;
         }
         case BlockPredicate::Kind::MatchingFluids:
-            return info.has(kStateWater) || info.has(kStateLava);
+            if (info.has(kStateWater)) return info.fluidLevel == 0 ? p.water : p.flowingWater;
+            if (info.has(kStateLava)) return info.fluidLevel == 0 ? p.lava : p.flowingLava;
+            return p.empty;
         case BlockPredicate::Kind::AllOf: {
             for (const auto& child : p.children) {
                 if (!testPredicate(child, context, x, y, z)) return false;
@@ -536,6 +546,13 @@ std::int32_t DecorationRandom::nextInt(std::int32_t bound) {
     return value;
 }
 
+// BitRandomSource.nextLong uses two calls to WorldgenRandom.next, adding a signed low word.
+std::int64_t DecorationRandom::nextLong() {
+    const auto high = static_cast<std::uint64_t>(next(32)) << 32;
+    const auto low = static_cast<std::uint64_t>(next(32));
+    return static_cast<std::int64_t>(high + low);
+}
+
 bool DecorationRandom::nextBoolean() { return next(1) != 0; }
 
 float DecorationRandom::nextFloat() { return static_cast<float>(next(24)) * 5.9604645E-8f; }
@@ -569,15 +586,17 @@ double DecorationRandom::nextGaussian() {
 
 std::int64_t DecorationRandom::setDecorationSeed(std::int64_t levelSeed, int minBlockX, int minBlockZ) {
     setSeed(levelSeed);
-    const std::int64_t i = nextLong() | 1L;
-    const std::int64_t j = nextLong() | 1L;
-    const std::int64_t k = (static_cast<std::int64_t>(minBlockX) * i + static_cast<std::int64_t>(minBlockZ) * j) ^ levelSeed;
-    setSeed(k);
-    return k;
+    // Use unsigned arithmetic for Java's wrapping long multiplication at negative and distant chunks.
+    const std::uint64_t xScale = static_cast<std::uint64_t>(nextLong()) | 1;
+    const std::uint64_t zScale = static_cast<std::uint64_t>(nextLong()) | 1;
+    const auto offset = static_cast<std::uint64_t>(minBlockX) * xScale + static_cast<std::uint64_t>(minBlockZ) * zScale;
+    const auto seed = static_cast<std::int64_t>(offset ^ static_cast<std::uint64_t>(levelSeed));
+    setSeed(seed);
+    return seed;
 }
 
 void DecorationRandom::setFeatureSeed(std::int64_t decorationSeed, int index, int step) {
-    setSeed(decorationSeed + static_cast<std::int64_t>(index) + static_cast<std::int64_t>(10000 * step));
+    setSeed(static_cast<std::int64_t>(static_cast<std::uint64_t>(decorationSeed) + index + 10000ULL * step));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -589,7 +608,10 @@ int IntProvider::sample(DecorationRandom& random) const {
         case Kind::Uniform: return betweenInclusive(random, min, max);
         case Kind::BiasedToBottom: return min + random.nextInt(random.nextInt(max - min + 1) + 1);
         case Kind::Trapezoid:
-            if (plateau == 0 && max == -min) return random.nextInt(max + 1) - random.nextInt(max + 1);
+            if (plateau == 0 && max == -min) {
+                const int first = random.nextInt(max + 1);
+                return first - random.nextInt(max + 1);
+            }
             {
                 const int span = max - min;
                 if (plateau == span) return betweenInclusive(random, min, max);
@@ -746,17 +768,29 @@ Block FeatureWorld::get(int x, int y, int z) const {
     return blocks_[static_cast<std::size_t>(index(x & 15, y, z & 15))];
 }
 
-bool FeatureWorld::counts(int kind, Block block, int y) const {
-    (void)y;
-    const StateInfo& info = registry_.state(block);
-    switch (kind) {
-        case WorldSurface: return !info.has(kStateAir);
-        case OceanFloor: return info.has(kStateFullCollision) && !info.has(kStateLiquid);
-        case MotionBlocking: return info.has(kStateFullCollision) || info.has(kStateLiquid);
-        default: {
-            if (!(info.has(kStateFullCollision) || info.has(kStateLiquid))) return false;
-            return !endsWith(registry_.type(block).name, "_leaves");
+bool FeatureWorld::canSurvive(const BlockSupport& support, Block state, int x, int y, int z) const {
+    int light = 0;
+    const auto& name = registry_.type(state).name;
+    if (name == "red_mushroom" || name == "brown_mushroom") {
+        // Decoration precedes the light engine. Account for direct sky through the canopy and nearby emitters.
+        if (generator_.options().noiseSettings != "minecraft:nether") {
+            light = 15;
+            for (int sy = height(WorldSurface, x, z) - 1; sy > y && light >= 13; --sy) light -= registry_.state(get(x, sy, z)).dampening;
         }
+        static constexpr int sides[][3] = {{0, -1, 0}, {0, 1, 0}, {-1, 0, 0}, {1, 0, 0}, {0, 0, -1}, {0, 0, 1}};
+        for (const auto& d : sides) light = std::max(light, registry_.state(get(x + d[0], y + d[1], z + d[2])).emission - 1);
+    }
+    return support.canSurvive(state, x, y, z, [this](int bx, int by, int bz) { return get(bx, by, bz); }, light);
+}
+
+bool FeatureWorld::counts(int kind, Block block, int) const {
+    // Keep the live heightmaps consistent with the ones that the terrain generator built.
+    const auto& facts = generator_.blockFacts();
+    switch (kind) {
+        case WorldSurface: return !registry_.isAir(block);
+        case OceanFloor: return facts.blocksMotion(block);
+        case MotionBlocking: return facts.isMotionBlocking(block);
+        default: return facts.isMotionBlocking(block) && !endsWith(registry_.type(block).name, "_leaves");
     }
 }
 
@@ -860,16 +894,20 @@ int FeatureWorld::height(int kind, int x, int z) const {
 
 worldgen::BiomeId FeatureWorld::biomeAt(int x, int y, int z) const {
     // BiomeManager.getBiome: the quart the position falls in (the game caches by quart too, see biomeQuarts_).
-    const std::int64_t key = (static_cast<std::int64_t>(x >> 2) & 0x3FFFFFF) | ((static_cast<std::int64_t>(y >> 2) & 0xFFFF) << 26) |
-                             ((static_cast<std::int64_t>(z >> 2) & 0x3FFFFFF) << 42);
+    // The chosen quart can differ even within one 4 x 4 column. Caching by x >> 2 made a tree's biome
+    // depend on which position happened to be queried first.
+    const auto& source = generator_.biomeSource();
+    const auto q = source.zoom(x, y, z);
+    const std::int64_t key = (static_cast<std::int64_t>(q.x) & 0xFFFFFF) | ((static_cast<std::int64_t>(q.y) & 0xFFFF) << 24) |
+                             ((static_cast<std::int64_t>(q.z) & 0xFFFFFF) << 40);
     const auto it = biomeQuarts_.find(key);
     if (it != biomeQuarts_.end()) return it->second;
-    const worldgen::BiomeId biome = generator_.biomeAt(x, y, z);
+    const worldgen::BiomeId biome = source.noiseBiome(q.x, q.y, q.z);
     biomeQuarts_.emplace(key, biome);
     return biome;
 }
 
-void FeatureWorld::writeBack(Chunk& chunk) {
+void FeatureWorld::writeBack(Chunk& chunk, const BlockSupport& support) {
     for (int sy = 0; sy < kSectionCount; ++sy) {
         if (!touched_[static_cast<std::size_t>(sy)]) continue;
         SectionBuilder builder;
@@ -878,8 +916,12 @@ void FeatureWorld::writeBack(Chunk& chunk) {
         for (int ly = 0; ly < 16; ++ly) {
             for (int z = 0; z < 16; ++z) {
                 for (int x = 0; x < 16; ++x) {
-                    const Block block = blocks_[static_cast<std::size_t>(index(x, y0 + ly, z))];
-                    if (builder.get(x, ly, z) != block) builder.set(x, ly, z, block);
+                    Block& block = blocks_[static_cast<std::size_t>(index(x, y0 + ly, z))];
+                    if (builder.get(x, ly, z) == block) continue;
+                    // Later features can replace a plant's soil or its water. Work upwards so a lost base
+                    // also invalidates the rest of a column, even across a section boundary.
+                    if (support.needsSoil(block) && !canSurvive(support, block, chunkX_ * 16 + x, y0 + ly, chunkZ_ * 16 + z)) block = Block::Air;
+                    builder.set(x, ly, z, block);
                 }
             }
         }
@@ -1084,7 +1126,12 @@ bool placeInline(Context& context, const nlohmann::json& entry, int x, int y, in
         feature = &*named;
         const auto list = entry.find("placement");
         if (list != entry.end() && list->is_array()) {
-            for (const auto& m : *list) placement.push_back(parseModifier(m));
+            for (const auto& m : *list) {
+                Modifier modifier = parseModifier(m, context.bounds);
+                resolvePredicateStates(modifier.predicate, context.registry);
+                resolvePredicateStates(modifier.allowed, context.registry);
+                placement.push_back(std::move(modifier));
+            }
         }
     } else if (entry.contains("type")) {
         feature = &entry;
@@ -1200,12 +1247,12 @@ void appendPlacedIds(const nlohmann::json& entry, const fs::path& tagDir, std::v
 
 // FeatureSorter.buildFeaturesPerStep: the game sorts every placed feature of every step so that one feature always comes
 // after the features that precede it in a biome's list; that sorted position is the `index` setFeatureSeed uses. A depth
-// first search over the "comes before" edges, starting at the vertices in (first-seen id, index in the biome's list) order.
+// first search over the "comes before" edges, starting at the vertices in (step, first-seen id) order.
 void sortFeatures(Features::Impl& impl, const std::vector<std::vector<std::vector<int>>>& biomeStepLists, std::size_t biomeCount) {
     (void)biomeCount;
     std::unordered_map<int, int> idOf;  // placed index -> first-seen id
     int nextId = 0;
-    using Key = std::pair<int, int>;    // (id, spawn index) — the comparator the game uses
+    using Key = std::pair<int, int>;    // (step, first-seen id)
     struct Data {
         Key key;
         int placed;
@@ -1219,7 +1266,7 @@ void sortFeatures(Features::Impl& impl, const std::vector<std::vector<std::vecto
             for (int placedIndex : steps[step]) {
                 const auto [it, inserted] = idOf.emplace(placedIndex, nextId);
                 if (inserted) ++nextId;
-                Data data{{it->second, static_cast<int>(step)}, placedIndex, static_cast<int>(step)};
+                Data data{{static_cast<int>(step), it->second}, placedIndex, static_cast<int>(step)};
                 list.push_back(data);
                 nodes[data.key] = data;
             }
@@ -1294,14 +1341,30 @@ std::shared_ptr<const Features> Features::load(const worldgen::OverworldGenerato
     // Configured features.
     std::unordered_map<std::string, int> configuredByName;
     std::error_code ec;
+    // A tree's ground providers can name entries in the block_state_provider registry, not blocks.
+    std::unordered_map<std::string, nlohmann::json> providers;
+    for (const auto& entry : std::filesystem::directory_iterator(worldgen / "block_state_provider", ec)) {
+        if (entry.path().extension() != ".json") continue;
+        if (auto doc = features::readJson(entry.path())) providers.emplace("minecraft:" + features::stem(entry.path()), std::move(*doc));
+    }
+    const auto resolveProvider = [&](nlohmann::json& node, const char* key) {
+        auto value = node.find(key);
+        if (value == node.end() || !value->is_string()) return;
+        const auto provider = providers.find(features::withNamespace(value->get<std::string>()));
+        if (provider != providers.end()) *value = provider->second;
+    };
     for (const auto& entry : std::filesystem::directory_iterator(worldgen / "feature", ec)) {
         if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
-        const auto doc = features::readJson(entry.path());
+        auto doc = features::readJson(entry.path());
         if (!doc) continue;
+        resolveProvider(*doc, "below_trunk_provider");
+        if (auto decorators = doc->find("decorators"); decorators != doc->end() && decorators->is_array()) {
+            for (auto& decorator : *decorators) resolveProvider(decorator, "provider");
+        }
         features::ConfiguredFeature configured;
         configured.id = "minecraft:" + features::stem(entry.path());
         configured.type = doc->value("type", std::string());
-        configured.doc = std::make_shared<const nlohmann::json>(*doc);
+        configured.doc = std::make_shared<const nlohmann::json>(std::move(*doc));
         configured.supported = features::configuredTypeSupported(configured.type);
         configuredByName[configured.id] = static_cast<int>(impl->configured.size());
         impl->configured.push_back(std::move(configured));
@@ -1344,6 +1407,7 @@ std::shared_ptr<const Features> Features::load(const worldgen::OverworldGenerato
     const std::filesystem::path placedTagDir = root / "data" / "minecraft" / "tags" / "worldgen" / "placed_feature";
     impl->biomeSteps.assign(generator.biomes().size() * static_cast<std::size_t>(kSteps), Impl::BiomeStep{});
     impl->biomeHasFeature.assign(impl->placed.size(), std::vector<std::uint8_t>(generator.biomes().size(), 0));
+    impl->wooded.assign(generator.biomes().size(), false);
     std::vector<std::vector<std::vector<int>>> biomeStepLists;
     for (worldgen::BiomeId biome : order) {
         const std::string name = features::withoutNamespace(generator.biomes().name(biome));
@@ -1371,6 +1435,12 @@ std::shared_ptr<const Features> Features::load(const worldgen::OverworldGenerato
                     if (placed == placedByName.end()) continue;
                     steps[static_cast<std::size_t>(step)].push_back(placed->second);
                     impl->biomeHasFeature[static_cast<std::size_t>(placed->second)][biome] = 1;
+                    // In 26.3 the vegetation step grows trees directly or through these selectors. This is a
+                    // conservative filter for requests for branches, not a choice of tree species or density.
+                    const auto& type = impl->configuredOf(impl->placed[static_cast<std::size_t>(placed->second)]).type;
+                    if (step == 9 && (type == "minecraft:tree" || type == "minecraft:random_selector" || type == "minecraft:weighted_random_selector")) {
+                        impl->wooded[biome] = true;
+                    }
                 }
             }
         }
@@ -1405,39 +1475,35 @@ void Features::decorateOnly(Chunk& chunk, int chunkX, int chunkZ, const worldgen
 
 namespace {
 
-// The biomes a chunk decorates with, from its own generated biome map.
-std::vector<worldgen::BiomeId> ownBiomes(const worldgen::ChunkExtras& extras) {
+// ChunkGenerator.applyBiomeDecoration takes every biome in the nine chunks around the origin.
+// Cache the distinct ids per chunk, not just samples of a middle column: a thin shoreline or a
+// forest edge can be the only part of the chunk that needs a particular placed feature.
+std::vector<worldgen::BiomeId> regionBiomes(const Features::Impl& impl, int cx, int cz, const worldgen::ChunkBiomes* center = nullptr) {
+    static thread_local std::unordered_map<ChunkPos, std::vector<worldgen::BiomeId>, ChunkPosHash> cache;
+    static thread_local std::weak_ptr<const BlockTags> owner;
+    if (owner.lock() != impl.tags || cache.size() >= 1024) {
+        owner = impl.tags;
+        cache.clear();
+    }
     std::vector<worldgen::BiomeId> biomes;
-    for (const std::uint8_t id : extras.biomes.ids) {
-        if (std::find(biomes.begin(), biomes.end(), static_cast<worldgen::BiomeId>(id)) == biomes.end()) biomes.push_back(static_cast<worldgen::BiomeId>(id));
+    const auto& source = impl.generator->biomeSource();
+    for (int z = cz - 1; z <= cz + 1; ++z) {
+        for (int x = cx - 1; x <= cx + 1; ++x) {
+            auto [it, fresh] = cache.try_emplace(ChunkPos{x, z});
+            auto& ids = it->second;
+            if (fresh) {
+                worldgen::ChunkBiomes sampled;
+                const auto* map = x == cx && z == cz ? center : nullptr;
+                if (!map) {
+                    source.fillChunk(source.threadContext(), x, z, sampled);
+                    map = &sampled;
+                }
+                for (auto id : map->ids) if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+            }
+            for (auto id : ids) if (std::find(biomes.begin(), biomes.end(), id) == biomes.end()) biomes.push_back(id);
+        }
     }
     return biomes;
-}
-
-// A neighbour chunk's three biomes (the middle column at three heights, see decorateFiltered). Finding them costs a whole
-// density column for the surface height, and the same neighbour is asked for by the eight chunks around it, so the answer
-// is kept per generator and chunk on this thread: the decoration is a pure function of the seed and the position, so the
-// cache cannot go stale, and the biomes a chunk decorates with are the same wherever they are asked for.
-const std::vector<worldgen::BiomeId>& neighbourBiomes(const Features::Impl& impl, int cx, int cz) {
-    struct Entry {
-        const Features::Impl* owner;
-        int cx, cz;
-        std::vector<worldgen::BiomeId> biomes;
-    };
-    static thread_local std::vector<Entry> cache;
-    for (const Entry& entry : cache) {
-        if (entry.owner == &impl && entry.cx == cx && entry.cz == cz) return entry.biomes;
-    }
-    if (cache.size() >= 1024) cache.clear();  // (a long journey: the oldest answers go)
-    const int midX = cx * 16 + 8, midZ = cz * 16 + 8;
-    const int surface = features::surfaceColumnHeight(*impl.generator, midX, midZ) - 1;
-    Entry entry{&impl, cx, cz, {}};
-    for (int y : {kMinY + 8, surface, surface + 40}) {
-        const worldgen::BiomeId id = impl.generator->biomeAt(midX, y, midZ);
-        if (std::find(entry.biomes.begin(), entry.biomes.end(), id) == entry.biomes.end()) entry.biomes.push_back(id);
-    }
-    cache.push_back(std::move(entry));
-    return cache.back().biomes;
 }
 
 }  // namespace
@@ -1445,70 +1511,133 @@ const std::vector<worldgen::BiomeId>& neighbourBiomes(const Features::Impl& impl
 void Features::decorateFiltered(Chunk& chunk, int chunkX, int chunkZ, const worldgen::ChunkExtras& extras, std::vector<StepReport>* report,
                                 const std::string* configuredType) const {
     const Impl& impl = *impl_;
+    // BlockTags fills a lazy map: never let two workers populate the same map. The weak owner also
+    // distinguishes two successive worlds that happen to reuse the same addresses.
+    static thread_local std::weak_ptr<const BlockTags> owner;
+    static thread_local std::unique_ptr<BlockTags> tags;
+    if (owner.lock() != impl.tags) {
+        owner = impl.tags;
+        tags = std::make_unique<BlockTags>(*impl.tags);
+        features::g_surfaceColumns = {};
+    }
     features::FeatureWorld world(chunk, chunkX, chunkZ, extras, *impl.generator, *impl.registry);
-    // (the neighbour pass is what keeps a tree of the next chunk from being cut off at the border; it can be turned off
-    // to measure what it costs)
-    bool border = true;
-    if (const char* env = std::getenv("FALCON_FEATURE_BORDER")) border = std::atoi(env) != 0;
-    for (int dz = -1; dz <= 1; ++dz) {
-        for (int dx = -1; dx <= 1; ++dx) {
-            if ((dx != 0 || dz != 0) && !border) continue;
-            const int cx = chunkX + dx, cz = chunkZ + dz;
-            const bool own = dx == 0 && dz == 0;
-            features::DecorationRandom random(0);  // (the initial seed is overwritten by setDecorationSeed below)
-            features::Context context{world, random, *impl.generator, *impl.registry, *impl.support, *impl.tags, impl};
-            context.bounds = impl.bounds;
-            context.nearOnly = !own;
-            context.targetX = chunkX * 16;
-            context.targetZ = chunkZ * 16;
-            const std::int64_t decorationSeed = random.setDecorationSeed(impl.generator->seed(), cx * 16, cz * 16);
-            // The biomes whose features this chunk asks for: its own 3 x 3 neighbourhood's (the game collects every biome
-            // of the 3 x 3 chunks and filters each position by the biome there). This chunk's own cells are exact; a
-            // neighbour's come from the biome at its middle, which is the small approximation this port makes.
-            const std::vector<worldgen::BiomeId> biomes = own ? ownBiomes(extras) : neighbourBiomes(impl, cx, cz);
-            for (int step = 0; step < kSteps; ++step) {
-                std::vector<std::int32_t> sortedPositions;
-                for (worldgen::BiomeId biome : biomes) {
-                    if (biome >= impl.generator->biomes().size()) continue;
-                    const Impl::BiomeStep& range = impl.biomeSteps[static_cast<std::size_t>(biome) * static_cast<std::size_t>(kSteps) + static_cast<std::size_t>(step)];
-                    for (std::uint32_t i = 0; i < range.count; ++i) {
-                        const std::int32_t placedIndex = impl.biomeFeatures[range.first + i];
-                        const auto& index = impl.stepIndex[static_cast<std::size_t>(step)];
-                        const auto it = index.find(placedIndex);
-                        if (it != index.end()) sortedPositions.push_back(it->second);
-                    }
+    const auto run = [&](features::FeatureWorld& area, int cx, int cz, const std::vector<worldgen::BiomeId>& biomes,
+                         features::Branches* out, std::vector<StepReport>* stats) {
+        const bool own = area.chunkX() == cx && area.chunkZ() == cz;
+        features::DecorationRandom random(0);  // (the initial seed is overwritten by setDecorationSeed below)
+        features::Context context{area, random, *impl.generator, *impl.registry, *impl.support, *tags, impl};
+        context.bounds = impl.bounds;
+        context.nearOnly = !own;
+        context.branches = out;
+        context.targetX = chunkX * 16;
+        context.targetZ = chunkZ * 16;
+        const std::int64_t decorationSeed = random.setDecorationSeed(impl.generator->seed(), cx * 16, cz * 16);
+        for (int step = 0; step < kSteps; ++step) {
+            std::vector<std::int32_t> sortedPositions;
+            for (worldgen::BiomeId biome : biomes) {
+                if (biome >= impl.generator->biomes().size()) continue;
+                const Impl::BiomeStep& range = impl.biomeSteps[static_cast<std::size_t>(biome) * static_cast<std::size_t>(kSteps) + static_cast<std::size_t>(step)];
+                for (std::uint32_t i = 0; i < range.count; ++i) {
+                    const std::int32_t placedIndex = impl.biomeFeatures[range.first + i];
+                    const auto& index = impl.stepIndex[static_cast<std::size_t>(step)];
+                    const auto it = index.find(placedIndex);
+                    if (it != index.end()) sortedPositions.push_back(it->second);
                 }
-                std::sort(sortedPositions.begin(), sortedPositions.end());
-                sortedPositions.erase(std::unique(sortedPositions.begin(), sortedPositions.end()), sortedPositions.end());
-                if (report != nullptr && own) report->push_back(StepReport{step, static_cast<int>(sortedPositions.size()), 0});
-                for (const std::int32_t sortedPosition : sortedPositions) {
-                    const std::int32_t placedIndex = impl.stepFeatures[static_cast<std::size_t>(step)][static_cast<std::size_t>(sortedPosition)];
-                    if (static_cast<std::size_t>(placedIndex) >= impl.placed.size() || !impl.placed[static_cast<std::size_t>(placedIndex)].supported) continue;
-                    if (configuredType != nullptr && impl.configuredOf(impl.placed[static_cast<std::size_t>(placedIndex)]).type != *configuredType) continue;
-                    random.setFeatureSeed(decorationSeed, sortedPosition, step);
-                    // The feature is placed from the corner of the chunk it belongs to (the pass's), not from this
-                    // chunk's: a neighbour's tree stands where the neighbour puts it, and only the part of it that reaches
-                    // into this chunk is kept (FeatureWorld::set drops the rest). Running it from this chunk's corner
-                    // instead would grow a second, third ... copy of every feature here.
-                    // (the origin's y is the dimension's own bottom: every feature of this data sets its y through a
-                    // heightmap or a height range, so only a feature without one would read it)
-                    const int changedBefore = world.changes();
-                    const bool placed = impl.place(placedIndex, context, cx * 16, impl.bounds.minY, cz * 16);
-                    const int placedBlocks = world.changes() - changedBefore;
-                    if (report != nullptr && own) report->back().placed += placed ? 1 : 0;
-                    // FALCON_FEATURE_TRACE=1: every placed feature of the chunk that is being decorated, whether it wrote
-                    // anything, and how many blocks it wrote. The line a disagreement with the game's decoration is read
-                    // from first.
-                    static const bool trace = std::getenv("FALCON_FEATURE_TRACE") != nullptr;
-                    if (trace && own) {
-                        std::fprintf(stderr, "[features] chunk %d,%d step %2d index %3d %-42s %s (%d blocks)\n", chunkX, chunkZ, step, sortedPosition,
-                                     impl.placed[static_cast<std::size_t>(placedIndex)].id.c_str(), placed ? "placed" : "-", placedBlocks);
-                    }
+            }
+            std::sort(sortedPositions.begin(), sortedPositions.end());
+            sortedPositions.erase(std::unique(sortedPositions.begin(), sortedPositions.end()), sortedPositions.end());
+            if (stats != nullptr) stats->push_back(StepReport{step, static_cast<int>(sortedPositions.size()), 0});
+            for (const std::int32_t sortedPosition : sortedPositions) {
+                const std::int32_t placedIndex = impl.stepFeatures[static_cast<std::size_t>(step)][static_cast<std::size_t>(sortedPosition)];
+                if (static_cast<std::size_t>(placedIndex) >= impl.placed.size() || !impl.placed[static_cast<std::size_t>(placedIndex)].supported) continue;
+                if (configuredType != nullptr && impl.configuredOf(impl.placed[static_cast<std::size_t>(placedIndex)]).type != *configuredType) continue;
+                random.setFeatureSeed(decorationSeed, sortedPosition, step);
+                const int changedBefore = area.changes();
+                const bool placed = impl.place(placedIndex, context, cx * 16, impl.bounds.minY, cz * 16);
+                const int placedBlocks = area.changes() - changedBefore;
+                if (stats != nullptr) stats->back().placed += placed ? 1 : 0;
+                // FALCON_FEATURE_TRACE=1: every placed feature of the chunk that is being decorated, whether it wrote
+                // anything, and how many blocks it wrote. The line a disagreement with the game's decoration is read
+                // from first.
+                static const bool trace = std::getenv("FALCON_FEATURE_TRACE") != nullptr;
+                if (trace && own && &area == &world) {
+                    std::fprintf(stderr, "[features] chunk %d,%d step %2d index %3d %-42s %s (%d blocks)\n", cx, cz, step, sortedPosition,
+                                 impl.placed[static_cast<std::size_t>(placedIndex)].id.c_str(), placed ? "placed" : "-", placedBlocks);
                 }
             }
         }
+    };
+
+    bool border = true;
+    if (const char* env = std::getenv("FALCON_FEATURE_BORDER")) border = std::atoi(env) != 0;
+    const bool trees = border && std::find(impl.wooded.begin(), impl.wooded.end(), true) != impl.wooded.end() &&
+                       (!configuredType || *configuredType == "minecraft:tree" || *configuredType == "minecraft:random_selector" ||
+                        *configuredType == "minecraft:weighted_random_selector");
+    const auto slotAt = [&](int cx, int cz) -> Impl::BranchSlot& {
+        return impl.branches[static_cast<std::size_t>((cz & 31) * 32 + (cx & 31))];
+    };
+    // ChunkPyramid gives FEATURES a write radius of one. Our workers do not share mutable chunks, so
+    // run the source on its own terrain, in full, before importing any neighbours. A clipped replay
+    // would see air under checked saplings and skip earlier trees' draws from the same random stream.
+    if (trees) {
+        features::Branches out;
+        run(world, chunkX, chunkZ, regionBiomes(impl, chunkX, chunkZ, &extras.biomes), &out, report);
+        if (!configuredType) {
+            auto& slot = slotAt(chunkX, chunkZ);
+            std::lock_guard lock(slot.mutex);
+            slot.pos = {chunkX, chunkZ};
+            slot.blocks = std::make_shared<const features::Branches>(std::move(out));
+        }
     }
-    world.writeBack(chunk);
+    const auto branches = [&](int cx, int cz, const std::vector<worldgen::BiomeId>& biomes) -> std::shared_ptr<const features::Branches> {
+        auto& slot = slotAt(cx, cz);
+        std::unique_lock lock(slot.mutex, std::defer_lock);
+        if (!configuredType) {
+            lock.lock();
+            if (slot.blocks && slot.pos == ChunkPos{cx, cz}) return slot.blocks;
+        }
+        // A cold request cannot wait for a loaded neighbour. Reconstruct just its source pass, never
+        // recursively decorate it. Check the whole biome map, not just the chunk's middle column.
+        auto out = std::make_shared<features::Branches>();
+        if (std::any_of(biomes.begin(), biomes.end(), [&](auto id) { return id < impl.wooded.size() && impl.wooded[id]; })) {
+            worldgen::ChunkExtras base;
+            auto terrain = impl.generator->generate(cx, cz, base);
+            features::FeatureWorld area(*terrain, cx, cz, base, *impl.generator, *impl.registry);
+            run(area, cx, cz, biomes, out.get(), nullptr);
+        }
+        if (!configuredType) {
+            slot.pos = {cx, cz};
+            slot.blocks = out;
+        }
+        return out;
+    };
+    for (int dz = -1; dz <= 1; ++dz) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dz == 0) {
+                if (!trees) run(world, chunkX, chunkZ, regionBiomes(impl, chunkX, chunkZ, &extras.biomes), nullptr, report);
+                continue;
+            }
+            if (!border) continue;
+            const int cx = chunkX + dx, cz = chunkZ + dz;
+            const auto biomes = regionBiomes(impl, cx, cz);
+            run(world, cx, cz, biomes, nullptr, nullptr);
+            if (!trees) continue;
+            const auto blocks = branches(cx, cz, biomes);
+            for (const auto& b : *blocks) {
+                if (!world.inside(b.x, b.z)) continue;
+                const Block here = world.get(b.x, b.y, b.z);
+                if (!impl.registry->isAir(here)) {
+                    const auto& name = impl.registry->type(b.state).name;
+                    if (name == "vine" || name == "cocoa" || name == "bee_nest") continue;
+                    if (name.ends_with("_leaves") && impl.registry->type(here).name.ends_with("_leaves") &&
+                        impl.registry->get(here, "distance") <= impl.registry->get(b.state, "distance")) continue;
+                    if (!tags->contains("minecraft:replaceable_by_trees", impl.registry->state(here).block)) continue;
+                }
+                if (impl.registry->get(here, "persistent") != "true") world.set(b.x, b.y, b.z, b.state);
+            }
+        }
+    }
+    world.writeBack(chunk, *impl.support);
 }
 
 bool Features::treeFacts(worldgen::BiomeId biome, int& kind, int kinds[3], float& perChunk) const {
@@ -1674,7 +1803,10 @@ std::int32_t Features::Impl::indexOf(std::string_view id) const {
 bool Features::Impl::placeByName(std::string_view id, Context& context, int x, int y, int z) const {
     const std::int32_t index = indexOf(id);
     if (index < 0) return false;
-    return place(index, context, x, y, z);
+    // A selector's checked sapling is not the enclosing biome feature. Keep the latter for subsequent
+    // count positions; the nested context still shares the same world and random stream.
+    Context child = context;
+    return place(index, child, x, y, z);
 }
 
 

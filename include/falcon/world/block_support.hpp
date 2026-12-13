@@ -29,7 +29,7 @@ public:
 
     // `block` is a state that is about to be, or is, at (x, y, z); `at(x, y, z)` reads the world. True if it may stay there.
     using Reader = std::function<Block(int, int, int)>;
-    [[nodiscard]] bool canSurvive(Block block, int x, int y, int z, const Reader& at) const;
+    [[nodiscard]] bool canSurvive(Block block, int x, int y, int z, const Reader& at, int light = 0) const;
     // The state `block` at (x, y, z) must become when a neighbour changed: itself, or air if it cannot stay any more.
     [[nodiscard]] Block afterNeighborChange(Block block, int x, int y, int z, const Reader& at) const;
     // A block that is the lower half of a two-block-high block (tall grass, a door ...); its upper half is `upperHalf(block)`.
@@ -48,7 +48,7 @@ public:
     [[nodiscard]] Block connectedState(Block block, int x, int y, int z, const Reader& at) const;
 
 private:
-    enum class Soil : std::uint8_t { None, Vegetation, Crops, Dry };
+    enum class Soil : std::uint8_t { None, Vegetation, Crops, Dry, Cane, Cactus, Mushroom, Sturdy, LilyPad };
     const BlockRegistry* registry_ = nullptr;
     std::shared_ptr<const BlockBehaviours> behaviours_;  // may be null: only the game's blocks answer
     std::vector<Soil> soil_;                  // per block index
@@ -56,6 +56,7 @@ private:
     std::vector<std::uint8_t> partProperty_;  // per block index: 1 if it has a part = head/foot (a bed, whose two halves stand beside each other)
     std::vector<std::uint8_t> torchKind_;     // per block index: 1 a torch standing on the block below, 2 a wall torch hanging on the block behind it
     std::vector<std::uint8_t> bars_;          // per block index: 1 if it is a bars block (its four sides follow its neighbours)
+    std::vector<std::uint8_t> caneTag_, caneSideTag_, cactusTag_, mushroomTag_, lilyTag_;
     std::vector<std::uint8_t> vegetationTag_, cropsTag_, dryTag_;  // per block index: 1 if the tag holds it
 };
 
